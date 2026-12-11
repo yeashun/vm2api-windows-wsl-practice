@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+exec docker run --rm --network host \
+  --mount "type=bind,source=${VM2API_HOST_ROOT:-/opt/vm2api-practice}/data,target=/opt/vm2api/data" \
+  -e PGPASSWORD -e PGSSLMODE -e PGCONNECT_TIMEOUT \
+  --entrypoint pg_restore "${VM2API_PG_IMAGE:-postgres:18-alpine}" "$@"

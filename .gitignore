@@ -1,0 +1,17 @@
+# Generated installation files, credentials, upstream checkout and backups
+.private/
+.upstream/
+config.local.json
+.env
+.env.*
+!.env.example
+**/__pycache__/
+*.pyc
+*.log
+*.zip
+*.tar
+*.tar.gz
+data/
+vms/
+.DS_Store
+.vscode/

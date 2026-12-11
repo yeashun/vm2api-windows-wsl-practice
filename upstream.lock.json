@@ -1,0 +1,18 @@
+{
+  "repository": "https://github.com/dofastted/vm2api",
+  "commit": "018a822e611ba5698321b69590b4444b6f767179",
+  "version": "v1.4.225",
+  "image": "ghcr.io/dofastted/vm2api:v1.4.225",
+  "guest_image": "ghcr.io/dofastted/kin-os-ubuntu:24.04",
+  "backend_overrides": [
+    "docker/kin-os/build.mjs",
+    "src/lib/admin/panel-acl.mjs",
+    "src/lib/admin/panel-api.mjs",
+    "src/lib/admin/panel-routes.mjs",
+    "src/lib/admin/panel-users.mjs",
+    "src/server.mjs",
+    "src/lib/admin/panel-viewer.mjs",
+    "src/lib/admin/usage-counters.mjs"
+  ],
+  "patch": "patches/local-practice.patch"
+}

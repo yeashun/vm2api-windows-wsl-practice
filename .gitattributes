@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+# Unified patches require a space prefix on empty context lines.
+*.patch text eol=lf -whitespace
+*.ps1 text eol=lf

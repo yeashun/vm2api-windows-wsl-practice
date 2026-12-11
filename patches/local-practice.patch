@@ -1,0 +1,524 @@
+diff --git a/docker/kin-os/build.mjs b/docker/kin-os/build.mjs
+index f6a1e185c..ea9f6e181 100644
+--- a/docker/kin-os/build.mjs
++++ b/docker/kin-os/build.mjs
+@@ -23,7 +23,7 @@ function imageExists(tag) {
+ for (const [kernel, meta] of Object.entries(OS_CATALOG)) {
+   if (only.length && !only.some((arg) => kernel.includes(arg) || meta.dir.includes(arg) || meta.family === arg)) continue
+   // Tags are mutable: --pull refreshes an existing image so guest fixes reach cached hosts.
+-  if (pull && spawnSync('docker', ['pull', meta.image], { stdio: 'inherit' }).status === 0) continue
++  if (pull && spawnSync('docker', ['pull', meta.image], { stdio: 'inherit', timeout: pullOnly ? 10_000 : undefined }).status === 0) continue
+   if (!force && imageExists(meta.image)) {
+     console.log(`vm2api: keep existing ${meta.image}`)
+     continue
+diff --git a/src/lib/admin/panel-acl.mjs b/src/lib/admin/panel-acl.mjs
+index 18f2d0d54..90e490fcb 100644
+--- a/src/lib/admin/panel-acl.mjs
++++ b/src/lib/admin/panel-acl.mjs
+@@ -6,6 +6,7 @@ import { cragShopRoute } from './crag-shop.mjs'
+  *   admin  — full console + user management
+  *   super  — overview / cluster / logs / statistics + VM page (schedule only)
+  *   user   — tenant: vm (view, no reauth) / keys / billing / logs / statistics
++ *   viewer — shared overview only, no operational actions or request details
+  */
+ 
+ export const PANEL_VIEWS = [
+@@ -32,12 +33,14 @@ export const PANEL_VIEWS = [
+ ]
+ 
+ const ROLE_VIEWS = {
++  viewer: ['overview'],
+   user: ['vm', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'],
+   super: ['overview', 'cluster', 'logs', 'statistics', 'vm', 'crag-subscription'],
+   admin: PANEL_VIEWS.slice(),
+ }
+ 
+ const ROLE_CAPS = {
++  viewer: ['panel.read'],
+   user: ['panel.read', 'vm.read', 'vm.schedule', 'vm.create', 'keys.write', 'billing.read'],
+   super: ['panel.read', 'vm.read', 'vm.schedule'],
+   admin: ['*'],
+@@ -47,7 +50,7 @@ export function normalizePanelRole(role) {
+   const r = String(role || '')
+     .trim()
+     .toLowerCase()
+-  if (r === 'admin' || r === 'super' || r === 'user') return r
++  if (r === 'admin' || r === 'super' || r === 'user' || r === 'viewer') return r
+   return 'user'
+ }
+ 
+@@ -224,6 +227,14 @@ export function authorizePanelRoute(method, path, role) {
+   const m = String(method || 'GET').toUpperCase()
+   const p = String(path || '')
+ 
++  if (r === 'viewer') {
++    const ok = m === 'GET' && [
++      '/api/panel/me', '/api/panel/onboarding', '/api/panel/dashboard',
++      '/api/panel/usage', '/api/panel/request-logs/stats',
++    ].includes(p)
++    return ok ? { ok: true, role: r } : { ok: false, role: r, code: 'forbidden', message: '只读账号仅可查看总览' }
++  }
++
+   const shopRoute = cragShopRoute(m, p)
+   if (shopRoute === 'apply-renewal') return { ok: false, role: r, code: 'forbidden', message: 'Forbidden' }
+   if (shopRoute) return { ok: true, role: r }
+diff --git a/src/lib/admin/panel-api.mjs b/src/lib/admin/panel-api.mjs
+index 7b0a3d2fd..f784a6090 100644
+--- a/src/lib/admin/panel-api.mjs
++++ b/src/lib/admin/panel-api.mjs
+@@ -7,6 +7,7 @@
+  */
+ 
+ import { isBlockableClientId } from '../identity/blocked-clients.mjs'
++import { usageCountersFromLogs, sumUsageCounters } from './usage-counters.mjs'
+ import { hostMemoryPressureOf, LOCAL_HOST_KEY } from '../cluster/host-memory-pressure.mjs'
+ import { THINKING_DISPLAY_MODES } from '../protocol/thinking.mjs'
+ import { normalizeRedaction } from '../redaction/policy.mjs'
+@@ -794,11 +795,7 @@ export async function buildDashboard({
+       peak_5h: peak5,
+       peak_7d: peak7,
+       near_limit: near,
+-      requests: accounts.reduce((s, a) => s + (a.requests || 0), 0),
+-      tokens_in: accounts.reduce((s, a) => s + (a.tokens_in || 0), 0),
+-      tokens_out: accounts.reduce((s, a) => s + (a.tokens_out || 0), 0),
+-      cache_read_tokens: accounts.reduce((s, a) => s + (a.cache_read_tokens || 0), 0),
+-      cache_creation_tokens: accounts.reduce((s, a) => s + (a.cache_creation_tokens || 0), 0),
++      ...usageCountersFromLogs(dbTotals ?? billing?.total, sumUsageCounters(accounts)),
+       ...cacheHitStats(
+         billing?.total || {
+           input_tokens: accounts.reduce((s, a) => s + (a.tokens_in || 0), 0),
+@@ -1566,11 +1563,7 @@ export function buildUsage({ accountQuota, cfg, requestLog = null }) {
+       max_concurrency: a.max_concurrency,
+       rpm: a.rpm || 0,
+       max_rpm: a.max_rpm ?? 0,
+-      requests: a.requests,
+-      tokens_in: a.tokens_in,
+-      tokens_out: a.tokens_out,
+-      cache_read_tokens: a.cache_read_tokens || 0,
+-      cache_creation_tokens: a.cache_creation_tokens || 0,
++      ...usageCountersFromLogs(cost, a),
+       today_cost: cost?.today_cost || 0,
+       total_cost: cost?.total_cost || 0,
+       total_tokens: tokenTotal(cost),
+@@ -1618,11 +1611,7 @@ export function buildUsage({ accountQuota, cfg, requestLog = null }) {
+     billing: attachBillingMeta(billing, snap.accounts || []),
+     accounts,
+     totals: {
+-      requests: accounts.reduce((s, a) => s + (a.requests || 0), 0),
+-      tokens_in: accounts.reduce((s, a) => s + (a.tokens_in || 0), 0),
+-      tokens_out: accounts.reduce((s, a) => s + (a.tokens_out || 0), 0),
+-      cache_read_tokens: accounts.reduce((s, a) => s + (a.cache_read_tokens || 0), 0),
+-      cache_creation_tokens: accounts.reduce((s, a) => s + (a.cache_creation_tokens || 0), 0),
++      ...usageCountersFromLogs(billing?.total, sumUsageCounters(accounts)),
+       ...cacheHitStats(
+         billing?.total || {
+           input_tokens: accounts.reduce((s, a) => s + (a.tokens_in || 0), 0),
+@@ -2738,6 +2727,7 @@ function tokenTotal(row) {
+ 
+ function applyCostFields(target, cost, { coveredSince = null } = {}) {
+   if (!target) return
++  Object.assign(target, usageCountersFromLogs(cost, target))
+   const today = cost?.today && typeof cost.today === 'object' ? cost.today : null
+   const todayInput = Number(cost?.today_input_tokens ?? (today?.input_tokens || 0))
+   const todayRead = Number(cost?.today_cache_read_tokens ?? (today?.cache_read_tokens || 0))
+diff --git a/src/lib/admin/panel-routes.mjs b/src/lib/admin/panel-routes.mjs
+index cd7a7d085..401dbaefe 100644
+--- a/src/lib/admin/panel-routes.mjs
++++ b/src/lib/admin/panel-routes.mjs
+@@ -3,6 +3,7 @@
+  * envelopes are unchanged; slot start/reload go through startSlotReady.
+  */
+ import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
++import { viewerPanelPayload } from './panel-viewer.mjs'
+ import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
+ import fs from 'node:fs'
+ import path from 'node:path'
+@@ -1785,6 +1786,8 @@ export function createPanelHandler(ctx) {
+ 
+   return async function handlePanel(req, res, url) {
+     const p = url.pathname
++    const json = (response, status, body, ...rest) =>
++      (response?._integrationJson || ctx.json)(response, status, viewerPanelPayload(p, panelIdentity(req).role, body), ...rest)
+     if (!p.startsWith('/admin') && !p.startsWith('/api/panel')) return false
+ 
+     if (p.startsWith('/admin')) {
+diff --git a/src/lib/admin/panel-users.mjs b/src/lib/admin/panel-users.mjs
+index 1da3e506c..893d688ac 100644
+--- a/src/lib/admin/panel-users.mjs
++++ b/src/lib/admin/panel-users.mjs
+@@ -1,5 +1,5 @@
+ /**
+- * Panel operator accounts: scrypt passwords + admin/super/user roles.
++ * Panel operator accounts: scrypt passwords + admin/super/user/viewer roles.
+  *
+  * Env KIN_ADMIN_USER / KIN_ADMIN_PASSWORD seed the first admin when missing.
+  * After that, the database hash is the source of truth (panel can change it).
+@@ -11,7 +11,7 @@ import { UsersRepo } from '../db/repos/users-repo.mjs'
+ import { clampVmCreateQuota } from './resource-owner.mjs'
+ import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
+ 
+-export const PANEL_ROLES = ['admin', 'super', 'user']
++export const PANEL_ROLES = ['admin', 'super', 'user', 'viewer']
+ 
+ const SCRYPT_N = 16384
+ const SCRYPT_R = 8
+@@ -34,7 +34,8 @@ export function normalizeRole(role) {
+   const r = String(role || '')
+     .trim()
+     .toLowerCase()
+-  if (r === 'viewer' || r === 'readonly' || r === '普通') return 'user'
++  if (r === 'readonly' || r === '只读') return 'viewer'
++  if (r === '普通') return 'user'
+   if (r === '管理员') return 'admin'
+   return r
+ }
+@@ -108,7 +109,7 @@ function assertConcurrency(value) {
+ function assertRole(role) {
+   const r = normalizeRole(role)
+   if (!isPanelRole(r)) {
+-    const err = new Error('角色必须是 admin / super / user')
++    const err = new Error('角色必须是 admin / super / user / viewer')
+     err.code = 'invalid_role'
+     throw err
+   }
+diff --git a/src/server.mjs b/src/server.mjs
+index 2b015e2b5..44539b68e 100644
+--- a/src/server.mjs
++++ b/src/server.mjs
+@@ -1066,6 +1066,11 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer =
+   // Panel session
+   const session = verifyPanelSession(token)
+   if (session) {
++    if (session.role === 'viewer' && !new URL(req.url, 'http://localhost').pathname.startsWith('/api/panel/')) {
++      return rejectAuth(req, res, makeError({
++        type: ErrorType.PERMISSION, code: 'forbidden', message: '只读账号仅可查看总览', status: 403,
++      }))
++    }
+     if (!allowRate('panel:' + session.user)) {
+       return rejectAuth(
+         req,
+diff --git a/test/unit/panel-billing-lookup.test.mjs b/test/unit/panel-billing-lookup.test.mjs
+index c3c504a83..7c3c3103c 100644
+--- a/test/unit/panel-billing-lookup.test.mjs
++++ b/test/unit/panel-billing-lookup.test.mjs
+@@ -3,7 +3,40 @@ import assert from 'node:assert/strict'
+ import fs from 'node:fs'
+ import os from 'node:os'
+ import path from 'node:path'
+-import { buildUsage, buildVmList, indexBillingAccounts, lookupBilling } from '../../src/lib/admin/panel-api.mjs'
++import { buildDashboard, buildUsage, buildVmList, indexBillingAccounts, lookupBilling } from '../../src/lib/admin/panel-api.mjs'
++
++test('dashboard reads persisted totals when account memory is empty after restart', async (t) => {
++  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-dashboard-counters-'))
++  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
++  const persisted = { requests: 1234, input_tokens: 123456, output_tokens: 6543, cache_read_tokens: 234567 }
++  const result = await buildDashboard({
++    cfg: { paths: { project: root } },
++    accountQuota: { snapshot: () => ({ accounts: [] }) },
++    stickyRouter: { stats: () => ({}) }, routingConfig: {}, stats: {},
++    requestLog: { totals: () => persisted, billingStats: () => ({ total: persisted, accounts: [] }) },
++  })
++  assert.equal(result.data.summary.requests, 1234)
++  assert.equal(result.data.summary.tokens_in, 123456)
++  assert.equal(result.data.summary.tokens_out, 6543)
++})
++
++test('Codex usage uses persisted counters for the account and global totals', (t) => {
++  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-counters-'))
++  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
++  fs.mkdirSync(path.join(root, 'vms'))
++  fs.writeFileSync(path.join(root, 'vms', 'codex-one.json'), JSON.stringify({ id: 'codex-one', platform: 'openai', family: 'codex' }))
++  const persisted = { account_id: 'codex-one', vm_id: 'codex-one', requests: 123, input_tokens: 1000, output_tokens: 250, cache_read_tokens: 4000 }
++  const result = buildUsage({
++    cfg: { paths: { project: root } },
++    accountQuota: { snapshot: () => ({ accounts: [{ account_id: 'codex-one', vm_id: 'codex-one', requests: 0, tokens_in: 0, tokens_out: 0 }] }) },
++    requestLog: { billingStats: () => ({ total: persisted, accounts: [persisted] }) },
++  })
++  assert.equal(result.data.totals.requests, 123)
++  assert.equal(result.data.totals.tokens_in, 1000)
++  assert.equal(result.data.totals.tokens_out, 250)
++  assert.equal(result.data.accounts[0].requests, 123)
++  assert.equal(result.data.accounts[0].tokens_in, 1000)
++})
+ 
+ test('billing index keeps UUID row when leftover vm-id account is empty', () => {
+   const leftover = {
+diff --git a/test/unit/panel-users.test.mjs b/test/unit/panel-users.test.mjs
+index 11bb655f5..44292217c 100644
+--- a/test/unit/panel-users.test.mjs
++++ b/test/unit/panel-users.test.mjs
+@@ -108,6 +108,17 @@ function ownedStore(t) {
+   return fixture
+ }
+ 
++test('viewer accounts persist and authenticate without becoming tenants or operators', (t) => {
++  const { store } = ownedStore(t)
++  for (const role of ['viewer', 'readonly', '只读']) {
++    const username = 'reader' + store.list().length
++    const user = store.create({ username, password: 'readonly-pass', role })
++    assert.equal(user.role, 'viewer')
++    assert.equal(store.authenticate(username, 'readonly-pass').role, 'viewer')
++    assert.equal(store.getById(user.id).role, 'viewer')
++  }
++})
++
+ test('user concurrency defaults to 5, is visible, and can be changed', (t) => {
+   const { store } = ownedStore(t)
+   const plain = store.create({ username: 'tenant', password: 'tenant-pass' })
+diff --git a/web/src/features/overview/index.tsx b/web/src/features/overview/index.tsx
+index f98f22efa..29d48b630 100644
+--- a/web/src/features/overview/index.tsx
++++ b/web/src/features/overview/index.tsx
+@@ -69,10 +69,10 @@ function AlertChip({
+ }
+ 
+ export function OverviewPage() {
+-  const dash = useQuery(dashboardQueryOptions())
+-  const usage = useQuery(usageQueryOptions())
++  const dash = useQuery(dashboardQueryOptions(10_000))
++  const usage = useQuery(usageQueryOptions(10_000))
+   const since = opsSince('1h')
+-  const stats = useQuery(logStatsQueryOptions(since))
++  const stats = useQuery(logStatsQueryOptions(since, 10_000))
+   const d = dash.data || {}
+   const vms: Vm[] = d.vms || []
+   const summary = (d.summary || {}) as Record<string, unknown>
+diff --git a/web/src/features/users/index.tsx b/web/src/features/users/index.tsx
+index 67fe131b7..3df9ffd5b 100644
+--- a/web/src/features/users/index.tsx
++++ b/web/src/features/users/index.tsx
+@@ -56,6 +56,7 @@ const PASSWORD_MIN = 8
+ const PASSWORD_MAX = 128
+ 
+ const ROLE_LABELS: Record<PanelRole, string> = {
++  viewer: '只读',
+   admin: '管理员',
+   super: '运维',
+   user: '租户',
+diff --git a/web/src/types/panel-auth.ts b/web/src/types/panel-auth.ts
+index 89382b647..f2573cbcd 100644
+--- a/web/src/types/panel-auth.ts
++++ b/web/src/types/panel-auth.ts
+@@ -1,4 +1,4 @@
+-export type PanelRole = 'admin' | 'super' | 'user'
++export type PanelRole = 'admin' | 'super' | 'user' | 'viewer'
+ 
+ export type MeResponse = {
+   user: string
+diff --git a/src/lib/admin/panel-viewer.mjs b/src/lib/admin/panel-viewer.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/lib/admin/panel-viewer.mjs
+@@ -0,0 +1,57 @@
++/** Shared overview responses expose status and aggregate usage, never account configuration. */
++function pick(value, fields) {
++  return Object.fromEntries(fields.filter((key) => Object.hasOwn(value || {}, key)).map((key) => [key, value[key]]))
++}
++
++const COUNTERS = ['requests', 'tokens_in', 'tokens_out', 'input_tokens', 'output_tokens', 'cache_read_tokens',
++  'cache_creation_tokens', 'cache_hit_rate', 'today_cost', 'total_cost', 'peak_5h', 'peak_7d']
++const OPS = ['requests', 'success', 'errors', 'sla', 'error_rate', 'status_429', 'status_503', 'status_529',
++  'stream_requests', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens', 'total_cost',
++  'cache_hit_rate', 'sticky', 'qps', 'tps', 'duration', 'ttft']
++
++function opsWindow(value) {
++  if (!value) return value
++  return {
++    ...pick(value, OPS),
++    by_model: (value.by_model || []).map((row) => pick(row,
++      ['model', 'requests', 'errors', 'ttft_samples', 'avg_first_token_ms', 'avg_duration_ms'])),
++    ...(value.error_collection && { error_collection: {
++      ...pick(value.error_collection, ['total']),
++      by_class: (value.error_collection.by_class || []).map((row) => pick(row, ['id', 'label', 'owner', 'count'])),
++    } }),
++  }
++}
++
++function slotStatus(vm) {
++  return {
++    ...pick(vm, ['id', 'name', 'platform', 'family', 'runtime_type', 'status', 'has_token', 'has_refresh',
++      'schedulable', 'running', 'process_running', 'inflight', 'max_concurrency', 'max_rpm', 'cred_status',
++      'schedule_state', 'utilization_5h', 'utilization_7d', 'utilization_7d_oi', 'status_5h', 'status_7d',
++      'status_7d_oi', 'reset_5h', 'reset_7d', 'reset_7d_oi', 'expires_at', 'account_tier', 'near_limit']),
++    availability: pick(vm.availability, ['key', 'cls', 'label', 'text']),
++    codex_usage: { windows: (vm.codex_usage?.windows || []).map((window) => pick(window,
++      ['id', 'used_percent', 'reset_at', 'reset_after_seconds', 'window_minutes'])) },
++  }
++}
++
++export function viewerPanelPayload(path, role, body) {
++  if (role !== 'viewer' || body?.ok === false) return body
++  if (path === '/api/panel/dashboard') {
++    const data = body?.data || {}
++    return { ok: true, data: {
++      host: pick(data.host, ['cpu_pct', 'mem_total', 'mem_free', 'mem_used', 'mem_pct', 'rss', 'heap_used',
++        'heap_total', 'uptime', 'proc_uptime']),
++      summary: pick(data.summary, [...COUNTERS, 'vm_count', 'account_count', 'active_vm', 'near_limit']),
++      vms: (data.vms || []).map(slotStatus),
++      gateway_stats: pick(data.gateway_stats, ['requests', 'errors']),
++      ops: opsWindow(data.ops),
++    } }
++  }
++  if (path === '/api/panel/usage') {
++    return { ok: true, data: { totals: pick(body?.data?.totals, COUNTERS) } }
++  }
++  if (path === '/api/panel/request-logs/stats') {
++    return { ok: true, ...pick(body, ['bucket', 'since', 'until']), window: opsWindow(body?.window) }
++  }
++  return body
++}
+diff --git a/src/lib/admin/usage-counters.mjs b/src/lib/admin/usage-counters.mjs
+new file mode 100644
+--- /dev/null
++++ b/src/lib/admin/usage-counters.mjs
+@@ -0,0 +1,34 @@
++/** Prefer persisted request-log columns over legacy account-memory counters. */
++const COLUMNS = {
++  requests: 'requests',
++  tokens_in: 'input_tokens',
++  tokens_out: 'output_tokens',
++  cache_read_tokens: 'cache_read_tokens',
++  cache_creation_tokens: 'cache_creation_tokens',
++}
++
++function count(...values) {
++  for (const value of values) {
++    if (value == null || value === '') continue
++    const number = Number(value)
++    if (Number.isFinite(number) && number >= 0) return number
++  }
++  return 0
++}
++
++export function usageCountersFromLogs(row, fallback = {}) {
++  return Object.fromEntries(
++    Object.entries(COLUMNS).map(([key, column]) => [
++      key,
++      count(row?.[column], row?.[key], fallback?.[key], fallback?.[column]),
++    ]),
++  )
++}
++
++export function sumUsageCounters(rows = []) {
++  const total = usageCountersFromLogs(null)
++  for (const row of rows) {
++    for (const [key, value] of Object.entries(usageCountersFromLogs(row))) total[key] += value
++  }
++  return total
++}
+diff --git a/test/unit/guest-prewarm-timeout.test.mjs b/test/unit/guest-prewarm-timeout.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/test/unit/guest-prewarm-timeout.test.mjs
+@@ -0,0 +1,21 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import { fileURLToPath } from 'node:url'
++import { spawnSync } from 'node:child_process'
++
++test('an unreachable image registry does not block startup with a cached guest image', { skip: process.platform === 'win32', timeout: 20000 }, (t) => {
++  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-prewarm-timeout-'))
++  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
++  fs.writeFileSync(path.join(temp, 'docker'), '#!/bin/sh\ncase "$1:$2" in\n  pull:*) exec sleep 60;;\n  image:inspect) exit 0;;\n  *) exit 90;;\nesac\n', { mode: 0o755 })
++  const script = fileURLToPath(new URL('../../docker/kin-os/build.mjs', import.meta.url))
++  const started = Date.now()
++  const result = spawnSync(process.execPath, [script, '--pull-only', 'ubuntu'], {
++    env: { ...process.env, PATH: temp + path.delimiter + process.env.PATH }, encoding: 'utf8', timeout: 16000,
++  })
++  assert.equal(result.status, 0, result.stderr)
++  assert.match(result.stdout, /keep existing.*kin-os-ubuntu/, JSON.stringify({ stderr: result.stderr, error: result.error?.message }))
++  assert.ok(Date.now() - started < 16000)
++})
+diff --git a/test/unit/panel-usage-counters.test.mjs b/test/unit/panel-usage-counters.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/test/unit/panel-usage-counters.test.mjs
+@@ -0,0 +1,28 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { usageCountersFromLogs, sumUsageCounters } from '../../src/lib/admin/usage-counters.mjs'
++
++test('Codex usage reads persisted counters when account memory remains zero', () => {
++  assert.deepEqual(
++    usageCountersFromLogs(
++      { requests: 1234, input_tokens: 123456, output_tokens: 6543, cache_read_tokens: 234567 },
++      { requests: 0, tokens_in: 0, tokens_out: 0 },
++    ),
++    { requests: 1234, tokens_in: 123456, tokens_out: 6543, cache_read_tokens: 234567, cache_creation_tokens: 0 },
++  )
++})
++
++test('an authoritative zero is preserved and unavailable columns fall back individually', () => {
++  assert.deepEqual(
++    usageCountersFromLogs({ requests: 0, input_tokens: '19', output_tokens: null }, { requests: 22, tokens_out: 7, cache_read_tokens: 5 }),
++    { requests: 0, tokens_in: 19, tokens_out: 7, cache_read_tokens: 5, cache_creation_tokens: 0 },
++  )
++})
++
++test('missing billing keeps legacy accounts usable without invalid values leaking into the UI', () => {
++  assert.deepEqual(
++    sumUsageCounters([{ requests: 1, tokens_in: 2 }, { requests: 3, tokens_in: 4, tokens_out: 5, cache_read_tokens: 8 }]),
++    { requests: 4, tokens_in: 6, tokens_out: 5, cache_read_tokens: 8, cache_creation_tokens: 0 },
++  )
++  assert.equal(usageCountersFromLogs({ requests: NaN }, { requests: 2 }).requests, 2)
++})
+diff --git a/test/unit/panel-viewer.test.mjs b/test/unit/panel-viewer.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/test/unit/panel-viewer.test.mjs
+@@ -0,0 +1,52 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { authorizePanelRoute, viewsForRole, capabilitiesForRole, normalizePanelRole } from '../../src/lib/admin/panel-acl.mjs'
++import { viewerPanelPayload } from '../../src/lib/admin/panel-viewer.mjs'
++
++test('viewer can fetch the overview but cannot read secrets, request details or run actions', () => {
++  assert.equal(normalizePanelRole('viewer'), 'viewer')
++  assert.deepEqual(viewsForRole('viewer'), ['overview'])
++  assert.deepEqual(capabilitiesForRole('viewer'), ['panel.read'])
++  for (const path of ['/api/panel/me', '/api/panel/onboarding', '/api/panel/dashboard', '/api/panel/usage', '/api/panel/request-logs/stats']) {
++    assert.equal(authorizePanelRoute('GET', path, 'viewer').ok, true, path)
++    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) assert.equal(authorizePanelRoute(method, path, 'viewer').ok, false)
++  }
++  for (const path of ['/api/panel/users', '/api/panel/api-keys', '/api/panel/routing', '/api/panel/backups',
++    '/api/panel/vms', '/api/panel/vms/pro/credentials', '/api/panel/request-logs', '/api/panel/request-logs/abc',
++    '/api/panel/crag-shop/orders', '/api/panel/dashboard/extra']) {
++    for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']) assert.equal(authorizePanelRoute(method, path, 'viewer').ok, false, method + ' ' + path)
++  }
++  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/pro/schedulable', 'viewer').ok, false)
++})
++
++test('viewer overview is a projection; new configuration fields cannot appear by default', () => {
++  const original = { ok: true, data: {
++    host: { cpu_pct: 3, env: 'secret' }, summary: { requests: 123, tokens_in: 100, secret: 'secret' },
++    billing: { accounts: [{ email: 'secret' }] }, routing: { secret: 'secret' },
++    vms: [{ id: 'pro', status: 'running', has_token: true, proxy: { password: 'secret' }, access_token: 'secret',
++      email: 'secret', availability: { key: 'ok', debug: 'secret' }, codex_usage: { raw: 'secret', windows: [{ id: '7d', used_percent: 1, raw: 'secret' }] } }],
++    ops: { requests: 3, errors: 1, error_collection: { examples: ['secret'] }, by_model: [{ model: 'gpt', requests: 3, prompt: 'secret' }] },
++  } }
++  const projected = viewerPanelPayload('/api/panel/dashboard', 'viewer', original)
++  assert.equal(projected.data.summary.requests, 123)
++  assert.equal(projected.data.vms[0].availability.key, 'ok')
++  assert.equal(projected.data.vms[0].codex_usage.windows[0].used_percent, 1)
++  assert.equal(projected.data.ops.errors, 1)
++  assert.doesNotMatch(JSON.stringify(projected), /secret/)
++  assert.equal(viewerPanelPayload('/api/panel/dashboard', 'admin', original), original)
++  assert.equal(viewerPanelPayload('/api/panel/dashboard', 'super', original), original)
++})
++
++test('viewer usage and service quality omit identities and raw error details', () => {
++  const usage = viewerPanelPayload('/api/panel/usage', 'viewer', { ok: true, data: {
++    totals: { requests: 7, tokens_in: 45 }, accounts: [{ email: 'secret' }], billing: { secret: 'secret' },
++  } })
++  assert.deepEqual(usage, { ok: true, data: { totals: { requests: 7, tokens_in: 45 } } })
++  const stats = viewerPanelPayload('/api/panel/request-logs/stats', 'viewer', { ok: true,
++    window: { requests: 7, error_collection: { total: 2, by_class: [{ id: 'provider', label: '上游异常', owner: 'provider', count: 2, detail: 'secret' }], recent: [{ prompt: 'secret' }], secret: 'secret' } }, raw: 'secret',
++  })
++  assert.equal(stats.window.requests, 7)
++  assert.equal(stats.window.error_collection.total, 2)
++  assert.equal(stats.window.error_collection.by_class[0].count, 2)
++  assert.doesNotMatch(JSON.stringify(stats), /secret/)
++})

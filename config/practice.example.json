@@ -1,0 +1,18 @@
+{
+  "distribution": "Ubuntu-24.04",
+  "runtime_root": "/opt/vm2api-practice",
+  "project_name": "vm2api-practice",
+  "port": 8787,
+  "postgres_port": 15432,
+  "redis_port": 16379,
+  "proxy_port": 7897,
+  "proxy_host": "auto",
+  "backup_directory": "D:/vm2api-practice-backups",
+  "slot_id": "chatgpt-pro-local",
+  "model": "gpt-6.2-sol",
+  "client_names": ["user01", "user02", "user03", "user04", "user05", "user06"],
+  "key_concurrency": 4,
+  "key_rpm": 60,
+  "slot_concurrency": 12,
+  "slot_rpm": 120
+}
